@@ -79,6 +79,11 @@ const goProfile = () => {
 const getMenuIcon = (icon?: string) => {
   return icon || 'Menu'
 }
+
+/* 刷新当前页 */
+const handleRefresh = () => {
+  window.location.reload()
+}
 </script>
 
 <template>
@@ -158,7 +163,7 @@ const getMenuIcon = (icon?: string) => {
         <div class="header-right">
           <!-- 全屏按钮 -->
           <el-tooltip content="刷新" placement="bottom">
-            <el-icon class="header-icon" @click="() => location.reload()"><Refresh /></el-icon>
+            <el-icon class="header-icon" @click="handleRefresh"><Refresh /></el-icon>
           </el-tooltip>
           
           <!-- 用户下拉菜单 -->

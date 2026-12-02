@@ -132,7 +132,7 @@ const handleExceed: UploadProps['onExceed'] = (files, uploadFiles) => {
 
 const handleAvatarSuccess: UploadProps['onSuccess'] = (response, uploadFile) => {
     /* 给path赋值 */
-    path.value = response.data.path
+    regForm.path = response.data.path
     imageUrl.value = response.data.path
     /* 手动去掉上传成功的验证提示 */
     myupload.value?.clearValidate()
@@ -148,7 +148,7 @@ const beforeRemove: UploadProps['beforeRemove'] = (uploadFile, uploadFiles) => {
 }
 /* 点击叉号执行删除之后执行的钩子 */
 const handleRemove: UploadProps['onRemove'] = (file, uploadFiles) => {
-    path.value = ''
+    regForm.path = ''
 }
 
 
