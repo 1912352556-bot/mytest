@@ -4,8 +4,10 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.prefab.common.PageResult;
 import com.prefab.common.Result;
+import com.prefab.dto.StartDeliveryRequest;
 import com.prefab.entity.*;
 import com.prefab.mapper.*;
+import com.prefab.service.DeliverySimulationService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
@@ -34,6 +36,8 @@ public class DeliveryController {
     private final InventoryMapper inventoryMapper;
     private final DishMapper dishMapper;
     private final InventoryRecordMapper inventoryRecordMapper;
+    private final DeliveryTrackMapper deliveryTrackMapper;
+    private final DeliverySimulationService deliverySimulationService;
 
     // ==================== 配送人员 ====================
 
@@ -110,11 +114,13 @@ public class DeliveryController {
             @RequestParam(defaultValue = "1") Integer pageNum,
             @RequestParam(defaultValue = "10") Integer pageSize,
             @RequestParam(required = false) Integer deliveryStatus,
-            @RequestParam(required = false) Long deliveryPersonId) {
+            @RequestParam(required = false) Long deliveryPersonId,
+            @RequestParam(required = false) Long orderId) {
         Page<DeliveryTask> page = new Page<>(pageNum, pageSize);
         LambdaQueryWrapper<DeliveryTask> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(deliveryStatus != null, DeliveryTask::getDeliveryStatus, deliveryStatus)
                .eq(deliveryPersonId != null, DeliveryTask::getDeliveryPersonId, deliveryPersonId)
+               .eq(orderId != null, DeliveryTask::getOrderId, orderId)
                .orderByDesc(DeliveryTask::getCreateTime);
         Page<DeliveryTask> result = deliveryTaskMapper.selectPage(page, wrapper);
         
@@ -126,6 +132,11 @@ public class DeliveryController {
                     task.setOrderNo(order.getOrderNo());
                     task.setCustomerName(order.getCustomerName());
                     task.setCustomerPhone(order.getCustomerPhone());
+                    task.setExpectedDeliveryTime(order.getExpectedDeliveryTime());
+                    task.setOrderStatus(order.getOrderStatus());
+                    task.setTotalAmount(order.getTotalAmount());
+                    task.setLongitude(order.getLongitude());
+                    task.setLatitude(order.getLatitude());
                 }
             }
             if (task.getDeliveryPersonId() != null) {
@@ -152,6 +163,11 @@ public class DeliveryController {
                     task.setOrderNo(order.getOrderNo());
                     task.setCustomerName(order.getCustomerName());
                     task.setCustomerPhone(order.getCustomerPhone());
+                    task.setExpectedDeliveryTime(order.getExpectedDeliveryTime());
+                    task.setOrderStatus(order.getOrderStatus());
+                    task.setTotalAmount(order.getTotalAmount());
+                    task.setLongitude(order.getLongitude());
+                    task.setLatitude(order.getLatitude());
                 }
             }
             if (task.getDeliveryPersonId() != null) {
@@ -175,8 +191,15 @@ public class DeliveryController {
 
     @Operation(summary = "开始配送")
     @PutMapping("/task/{id}/start")
-    public Result<Void> startDelivery(@PathVariable Long id) {
+    public Result<Void> startDelivery(@PathVariable Long id,
+                                      @RequestBody(required = false) StartDeliveryRequest request) {
         DeliveryTask task = deliveryTaskMapper.selectById(id);
+        if (task == null) {
+            return Result.fail("配送任务不存在");
+        }
+        if (Integer.valueOf(2).equals(task.getDeliveryStatus())) {
+            return Result.fail("任务已送达");
+        }
         if (task != null) {
             task.setDeliveryStatus(1); // 配送中
             task.setPickupTime(LocalDateTime.now()); // 设置取货时间
@@ -196,6 +219,8 @@ public class DeliveryController {
                 scheduleTaskMapper.updateById(scheduleTask);
             }
         }
+        /* 自动出发：服务端按地图路线以 60km/h 推进位置，到达后自动完成 */
+        deliverySimulationService.start(id, request != null ? request.getRoutePoints() : null);
         return Result.success();
     }
 
@@ -207,6 +232,7 @@ public class DeliveryController {
         if (task == null) {
             return Result.fail("配送任务不存在");
         }
+        deliverySimulationService.stop(task.getId());
         
         // 1. 更新配送任务状态
         task.setDeliveryStatus(2); // 已送达
@@ -251,19 +277,45 @@ public class DeliveryController {
         if (task != null) {
             task.setDeliveryStatus(3); // 异常
             deliveryTaskMapper.updateById(task);
+            deliverySimulationService.stop(task.getId());
         }
         return Result.success();
     }
 
-    @Operation(summary = "获取配送轨迹")
+    @Operation(summary = "获取配送轨迹（按记录时间升序）")
     @GetMapping("/task/{taskId}/track")
-    public Result<List<Object>> getDeliveryTrack(@PathVariable Long taskId) {
-        return Result.success(new ArrayList<>());
+    public Result<List<DeliveryTrack>> getDeliveryTrack(@PathVariable Long taskId) {
+        List<DeliveryTrack> tracks = deliveryTrackMapper.selectList(new LambdaQueryWrapper<DeliveryTrack>()
+                .eq(DeliveryTrack::getDeliveryTaskId, taskId)
+                .orderByAsc(DeliveryTrack::getRecordTime)
+                .orderByAsc(DeliveryTrack::getId));
+        return Result.success(tracks);
     }
 
     @Operation(summary = "上报配送位置")
     @PostMapping("/task/location")
-    public Result<Void> reportLocation(@RequestBody Object data) {
+    public Result<Void> reportLocation(@RequestBody ReportLocationRequest request) {
+        if (request == null || request.getTaskId() == null
+                || request.getLongitude() == null || request.getLatitude() == null) {
+            return Result.fail("位置参数不完整");
+        }
+        DeliveryTask task = deliveryTaskMapper.selectById(request.getTaskId());
+        if (task == null) {
+            return Result.fail("配送任务不存在");
+        }
+        if (Integer.valueOf(2).equals(task.getDeliveryStatus())) {
+            return Result.fail("任务已送达，不能继续上报位置");
+        }
+        if (Integer.valueOf(3).equals(task.getDeliveryStatus())) {
+            return Result.fail("任务已异常，不能上报位置");
+        }
+        DeliveryTrack track = new DeliveryTrack();
+        track.setDeliveryTaskId(request.getTaskId());
+        track.setLongitude(request.getLongitude());
+        track.setLatitude(request.getLatitude());
+        track.setAddress(request.getAddress());
+        track.setRecordTime(LocalDateTime.now());
+        deliveryTrackMapper.insert(track);
         return Result.success();
     }
     
@@ -271,5 +323,13 @@ public class DeliveryController {
     @lombok.Data
     static class CompleteRequest {
         private Long deliveryTaskId;
+    }
+
+    @lombok.Data
+    static class ReportLocationRequest {
+        private Long taskId;
+        private java.math.BigDecimal longitude;
+        private java.math.BigDecimal latitude;
+        private String address;
     }
 }

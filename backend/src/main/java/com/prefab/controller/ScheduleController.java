@@ -1,6 +1,7 @@
 package com.prefab.controller;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.prefab.common.PageResult;
 import com.prefab.common.Result;
@@ -15,6 +16,7 @@ import com.prefab.mapper.ScheduleTaskMapper;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
 
@@ -93,32 +95,58 @@ public class ScheduleController {
         return Result.success(task);
     }
 
-    @Operation(summary = "创建调度任务")
+    @Operation(summary = "创建调度任务（幂等：已有待分配任务时直接复用）")
     @PostMapping
     public Result<ScheduleTask> createTask(@RequestBody ScheduleTask task) {
-        // 检查订单是否已存在调度任务
-        if (task.getOrderId() != null) {
-            LambdaQueryWrapper<ScheduleTask> wrapper = new LambdaQueryWrapper<>();
-            wrapper.eq(ScheduleTask::getOrderId, task.getOrderId());
-            ScheduleTask existTask = scheduleTaskMapper.selectOne(wrapper);
-            if (existTask != null) {
-                return Result.fail("该订单已存在调度任务");
-            }
+        if (task.getOrderId() == null) {
+            return Result.fail("订单ID不能为空");
         }
-        
+        Order order = orderMapper.selectById(task.getOrderId());
+        if (order == null) {
+            return Result.fail("订单不存在");
+        }
+        if (order.getOrderStatus() != null && order.getOrderStatus() >= 2) {
+            return Result.fail("订单已完成、配送中或已取消，无法再调度");
+        }
+
+        ScheduleTask existTask = scheduleTaskMapper.selectOne(new LambdaQueryWrapper<ScheduleTask>()
+                .eq(ScheduleTask::getOrderId, task.getOrderId())
+                .last("limit 1"));
+        if (existTask != null) {
+            int status = existTask.getTaskStatus() == null ? 0 : existTask.getTaskStatus();
+            if (status == 0) {
+                /* 自动派单失败后已生成待分配任务：直接复用，不报错 */
+                return Result.success(existTask);
+            }
+            if (status == 4) {
+                /* 已取消/异常退回的任务：重置为待分配（订单号唯一键，不能新建第二条） */
+                Integer priority = task.getPriority() != null ? task.getPriority() : 1;
+                String remark = task.getRemark() != null ? task.getRemark() : "重新调度";
+                scheduleTaskMapper.update(null, new LambdaUpdateWrapper<ScheduleTask>()
+                        .eq(ScheduleTask::getId, existTask.getId())
+                        .set(ScheduleTask::getTaskStatus, 0)
+                        .set(ScheduleTask::getAssigneeId, null)
+                        .set(ScheduleTask::getPriority, priority)
+                        .set(ScheduleTask::getRemark, remark));
+                existTask.setTaskStatus(0);
+                existTask.setAssigneeId(null);
+                existTask.setPriority(priority);
+                existTask.setRemark(remark);
+                return Result.success(existTask);
+            }
+            return Result.fail("该订单已存在进行中或已完成的调度任务，无需重复调度");
+        }
+
         // 生成任务编号
-        task.setTaskNo("SCH" + System.currentTimeMillis());
+        task.setTaskNo("SCH" + System.currentTimeMillis() + String.format("%03d", java.util.concurrent.ThreadLocalRandom.current().nextInt(1000)));
         task.setTaskStatus(0); // 待分配
-        
-        // 从订单中获取配送区域和期望配送时间
-        if (task.getOrderId() != null) {
-            Order order = orderMapper.selectById(task.getOrderId());
-            if (order != null) {
-                task.setDeliveryArea(order.getDeliveryArea());
-                task.setExpectedDeliveryTime(order.getExpectedDeliveryTime());
-            }
+        task.setAssigneeId(null);
+        if (task.getPriority() == null) {
+            task.setPriority(1);
         }
-        
+        task.setDeliveryArea(order.getDeliveryArea());
+        task.setExpectedDeliveryTime(order.getExpectedDeliveryTime());
+
         scheduleTaskMapper.insert(task);
         return Result.success(task);
     }
@@ -164,10 +192,43 @@ public class ScheduleController {
 
     @Operation(summary = "手动分配调度任务")
     @PutMapping("/assign")
+    @Transactional(rollbackFor = Exception.class)
     public Result<Void> assignTask(@RequestBody AssignRequest request) {
+        if (request == null || request.getTaskId() == null || request.getAssigneeId() == null) {
+            return Result.fail("请选择调度任务和配送员");
+        }
         ScheduleTask task = scheduleTaskMapper.selectById(request.getTaskId());
         if (task == null) {
             return Result.fail("调度任务不存在");
+        }
+        if (!Integer.valueOf(0).equals(task.getTaskStatus())) {
+            return Result.fail("该调度任务不是待分配状态，无法分配");
+        }
+        if (task.getAssigneeId() != null) {
+            return Result.fail("该调度任务已分配");
+        }
+        Order order = orderMapper.selectById(task.getOrderId());
+        if (order == null) {
+            return Result.fail("订单不存在");
+        }
+        if (!Integer.valueOf(0).equals(order.getOrderStatus())) {
+            return Result.fail("订单当前状态不允许分配");
+        }
+        DeliveryPerson person = deliveryPersonMapper.selectById(request.getAssigneeId());
+        if (person == null) {
+            return Result.fail("配送员不存在");
+        }
+        if (person.getUserId() == null) {
+            return Result.fail("该配送员未关联登录账号，无法接单");
+        }
+        if (Integer.valueOf(2).equals(person.getStatus())) {
+            return Result.fail("该配送员正在休息，无法分配");
+        }
+        long activeTasks = deliveryTaskMapper.selectCount(new LambdaQueryWrapper<DeliveryTask>()
+                .eq(DeliveryTask::getScheduleTaskId, task.getId())
+                .in(DeliveryTask::getDeliveryStatus, 0, 1));
+        if (activeTasks > 0) {
+            return Result.fail("该订单已有进行中的配送任务");
         }
         
         // 1. 更新调度任务状态
@@ -182,29 +243,23 @@ public class ScheduleController {
         scheduleTaskMapper.updateById(task);
         
         // 2. 创建配送任务
-        Order order = orderMapper.selectById(task.getOrderId());
-        if (order != null) {
-            DeliveryTask deliveryTask = new DeliveryTask();
-            deliveryTask.setDeliveryNo("DEL" + System.currentTimeMillis());
-            deliveryTask.setScheduleTaskId(task.getId());
-            deliveryTask.setOrderId(task.getOrderId());
-            deliveryTask.setDeliveryPersonId(request.getAssigneeId());
-            deliveryTask.setDeliveryAddress(order.getDeliveryAddress());
-            deliveryTask.setDeliveryStatus(0); // 待取货
-            deliveryTaskMapper.insert(deliveryTask);
-            
-            // 3. 更新订单状态
-            order.setOrderStatus(1); // 已调度
-            orderMapper.updateById(order);
-        }
-        
+        DeliveryTask deliveryTask = new DeliveryTask();
+        deliveryTask.setDeliveryNo("DEL" + System.currentTimeMillis() + String.format("%03d", java.util.concurrent.ThreadLocalRandom.current().nextInt(1000)));
+        deliveryTask.setScheduleTaskId(task.getId());
+        deliveryTask.setOrderId(task.getOrderId());
+        deliveryTask.setDeliveryPersonId(request.getAssigneeId());
+        deliveryTask.setDeliveryAddress(order.getDeliveryAddress());
+        deliveryTask.setDeliveryStatus(0); // 待取货
+        deliveryTaskMapper.insert(deliveryTask);
+
+        // 3. 更新订单状态
+        order.setOrderStatus(1); // 已调度
+        orderMapper.updateById(order);
+
         // 4. 更新配送员任务数量和状态
-        DeliveryPerson person = deliveryPersonMapper.selectById(request.getAssigneeId());
-        if (person != null) {
-            person.setCurrentTaskCount((person.getCurrentTaskCount() != null ? person.getCurrentTaskCount() : 0) + 1);
-            person.setStatus(1); // 配送中
-            deliveryPersonMapper.updateById(person);
-        }
+        person.setCurrentTaskCount((person.getCurrentTaskCount() != null ? person.getCurrentTaskCount() : 0) + 1);
+        person.setStatus(1); // 配送中
+        deliveryPersonMapper.updateById(person);
         
         return Result.success();
     }

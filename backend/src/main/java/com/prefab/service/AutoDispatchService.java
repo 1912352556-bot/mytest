@@ -185,9 +185,11 @@ public class AutoDispatchService {
                 .eq(ScheduleTask::getOrderId, orderId)
                 .last("limit 1"));
         if (task != null) {
+            /* 订单取消 → 调度任务已取消(4)；配送异常退回待调度 → 调度任务回到待分配(0)，方便人工重新指派 */
+            int scheduleStatus = (targetOrderStatus != null && targetOrderStatus == 0) ? 0 : 4;
             scheduleTaskMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<ScheduleTask>()
                     .eq(ScheduleTask::getId, task.getId())
-                    .set(ScheduleTask::getTaskStatus, 4)
+                    .set(ScheduleTask::getTaskStatus, scheduleStatus)
                     .set(ScheduleTask::getAssigneeId, null));
         }
 

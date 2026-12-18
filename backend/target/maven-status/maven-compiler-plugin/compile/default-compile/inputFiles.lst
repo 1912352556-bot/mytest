@@ -12,6 +12,7 @@ D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\entity\DishCategory.
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\common\ResultCode.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\service\impl\OrderServiceImpl.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\mapper\DishCategoryMapper.java
+D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\entity\DeliveryTrack.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\mapper\InventoryMapper.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\controller\OrderController.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\service\UserService.java
@@ -21,12 +22,14 @@ D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\config\JacksonConfig
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\service\OrderService.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\vo\UserVO.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\service\impl\UserServiceImpl.java
+D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\dto\RoutePoint.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\dto\UserQueryDTO.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\controller\FileController.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\entity\User.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\dto\LoginDTO.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\entity\Inventory.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\mapper\DictDataMapper.java
+D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\service\DeliverySimulationService.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\mapper\ScheduleTaskMapper.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\dto\OrderQueryDTO.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\mapper\DishMapper.java
@@ -34,6 +37,7 @@ D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\mapper\DeliveryTaskM
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\mapper\InventoryRecordMapper.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\mapper\DictTypeMapper.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\vo\DashboardVO.java
+D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\dto\StartDeliveryRequest.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\vo\LoginVO.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\PrefabDishScheduleApplication.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\mapper\UserMapper.java
@@ -52,6 +56,7 @@ D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\entity\Dish.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\config\WebConfig.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\controller\ScheduleController.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\dto\OrderDTO.java
+D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\mapper\DeliveryTrackMapper.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\entity\Order.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\controller\InventoryController.java
 D:\myproject\wfxyend\a-a-a\backend\src\main\java\com\prefab\entity\InventoryRecord.java

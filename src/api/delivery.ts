@@ -82,11 +82,14 @@ export const createDeliveryTask = (data: { scheduleTaskId: string; deliveryPerso
     data
   })
 
-/** 开始配送（取货） */
-export const startDelivery = (taskId: string) =>
+/** 开始配送（取货）；可携带地图规划好的路线点，开始后服务端自动按路线推进位置 */
+export const startDelivery = (taskId: string, routePoints?: Array<[number, number]>) =>
   request<Result<void>>({
     url: `/delivery/task/${taskId}/start`,
-    method: 'put'
+    method: 'put',
+    data: routePoints
+      ? { routePoints: routePoints.map((p) => ({ longitude: p[0], latitude: p[1] })) }
+      : undefined
   })
 
 /** 完成配送 */

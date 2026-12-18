@@ -35,6 +35,25 @@
         <van-step>已送达</van-step>
       </van-steps>
 
+      <!-- 配送实时位置 -->
+      <div v-if="deliveryInfo && showLiveMap" class="m-card">
+        <div class="m-card__head">
+          <span class="m-title">配送实时位置</span>
+          <span class="m-tag" :class="DELIVERY_STATUS_CLASS[deliveryInfo.deliveryStatus]">
+            {{ DELIVERY_STATUS_TEXT[deliveryInfo.deliveryStatus] || '未知' }}
+          </span>
+        </div>
+        <div class="m-detail__row">
+          <span class="m-muted">配送员</span>
+          <span>{{ deliveryInfo.deliveryPersonName || '-' }}</span>
+        </div>
+        <div v-if="liveLatestText !== '-'" class="m-detail__row">
+          <span class="m-muted">当前位置</span>
+          <span>{{ liveLatestText }}</span>
+        </div>
+        <div ref="mobileLiveMapEl" class="m-live-map"></div>
+      </div>
+
       <!-- 商品明细 -->
       <div class="m-card">
         <div class="m-card__head">
@@ -88,11 +107,18 @@
 /**
  * 客户：订单详情
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showConfirmDialog, showToast } from 'vant'
-import { cancelMyOrder, getMyOrderDetail } from '@/api/mobile'
-import { ORDER_STATUS_TEXT, expectedHint, formatTime } from '@/utils/mobileStatus'
+import { cancelMyOrder, getMyOrderDelivery, getMyOrderDetail } from '@/api/mobile'
+import {
+  DELIVERY_STATUS_CLASS,
+  DELIVERY_STATUS_TEXT,
+  ORDER_STATUS_TEXT,
+  expectedHint,
+  formatTime
+} from '@/utils/mobileStatus'
+import { buildRouteForTask, resolveTaskDestination } from '@/utils/routePlanner'
 
 const route = useRoute()
 const router = useRouter()
@@ -150,6 +176,256 @@ const loadDetail = async () => {
   } finally {
     loading.value = false
   }
+  await loadMobileDelivery()
+}
+
+/* ==================== 配送实时位置 ==================== */
+interface MobileOrderDelivery {
+  taskId: string
+  deliveryNo?: string
+  deliveryStatus: number
+  deliveryPersonName?: string
+  pickupTime?: string
+  deliveryTime?: string
+  deliveryAddress?: string
+  longitude?: number
+  latitude?: number
+  orderStatus?: number
+  tracks: DeliveryTrack[]
+}
+
+const deliveryInfo = ref<MobileOrderDelivery | null>(null)
+const liveTracks = ref<DeliveryTrack[]>([])
+const mobileLiveMapEl = ref<HTMLElement>()
+const liveLatestText = ref('-')
+
+let mobileMap: any = null
+let mobilePlannedLine: any = null
+let mobileTraveledLine: any = null
+let mobileCurrentMarker: any = null
+let mobileStartMarker: any = null
+let mobileEndMarker: any = null
+let mobilePollTimer: ReturnType<typeof setInterval> | null = null
+let mobilePollBusy = false
+let mobileMapInitializing = false
+
+const showLiveMap = computed(
+  () => !!deliveryInfo.value && (deliveryInfo.value.deliveryStatus >= 1 || liveTracks.value.length > 0)
+)
+
+const liveMarkerHtml = (text: string, color: string) => `<div style="
+  width: 26px; height: 26px; background: ${color};
+  border-radius: 50% 50% 50% 0; transform: rotate(-45deg);
+  display: flex; align-items: center; justify-content: center;
+  border: 2px solid #fff; box-shadow: 0 2px 6px rgba(0,0,0,0.3);
+"><span style="color: #fff; font-size: 11px; font-weight: 700; transform: rotate(45deg);">${text}</span></div>`
+
+const liveCurrentMarkerHtml = `<div style="
+  width: 22px; height: 22px; border-radius: 50%; background: #2563eb;
+  border: 3px solid #fff; display: flex; align-items: center; justify-content: center;
+  color: #fff; font-size: 10px; font-weight: 700;
+  box-shadow: 0 0 0 4px rgba(37,99,235,0.25), 0 2px 6px rgba(0,0,0,0.35);
+">车</div>`
+
+const refreshDetailSilent = async () => {
+  try {
+    const res = await getMyOrderDetail(String(route.params.id))
+    order.value = res.data.data
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+const updateMobileMap = () => {
+  const pts = liveTracks.value.map(
+    (t) => [Number(t.longitude), Number(t.latitude)] as [number, number]
+  )
+  if (mobileMap && pts.length >= 2) {
+    const path = pts.map((p) => new AMap.LngLat(p[0], p[1]))
+    if (!mobileTraveledLine) {
+      mobileTraveledLine = new AMap.Polyline({
+        path,
+        strokeColor: '#16a34a',
+        strokeWeight: 5,
+        strokeOpacity: 0.9,
+        lineJoin: 'round',
+        lineCap: 'round',
+        zIndex: 70
+      })
+      mobileMap.add(mobileTraveledLine)
+    } else {
+      mobileTraveledLine.setPath(path)
+    }
+  } else if (mobileTraveledLine && mobileMap) {
+    mobileMap.remove(mobileTraveledLine)
+    mobileTraveledLine = null
+  }
+
+  if (mobileMap && pts.length) {
+    const last = pts[pts.length - 1]
+    if (!mobileCurrentMarker) {
+      mobileCurrentMarker = new AMap.Marker({
+        position: new AMap.LngLat(last[0], last[1]),
+        content: liveCurrentMarkerHtml,
+        anchor: 'center',
+        zIndex: 130,
+        title: '配送员当前位置'
+      })
+      mobileMap.add(mobileCurrentMarker)
+    } else {
+      mobileCurrentMarker.setPosition(new AMap.LngLat(last[0], last[1]))
+    }
+  } else if (mobileCurrentMarker && mobileMap) {
+    mobileMap.remove(mobileCurrentMarker)
+    mobileCurrentMarker = null
+  }
+
+  if (liveTracks.value.length) {
+    const latest = liveTracks.value[liveTracks.value.length - 1]
+    liveLatestText.value =
+      latest.address ||
+      `${Number(latest.longitude).toFixed(5)}, ${Number(latest.latitude).toFixed(5)}`
+  } else {
+    liveLatestText.value = '-'
+  }
+}
+
+const ensureMobileMap = async () => {
+  if (!showLiveMap.value || mobileMap || mobileMapInitializing) return
+  if (!mobileLiveMapEl.value) {
+    await nextTick()
+    if (!mobileLiveMapEl.value) return
+  }
+  if (typeof AMap === 'undefined') return
+  mobileMapInitializing = true
+  try {
+    const info = deliveryInfo.value
+    if (!info) return
+    const dest = await resolveTaskDestination({
+      orderId: order.value?.id,
+      deliveryAddress: info.deliveryAddress,
+      longitude: info.longitude ?? order.value?.longitude,
+      latitude: info.latitude ?? order.value?.latitude
+    })
+    const end: [number, number] = dest ?? [116.397428, 39.90923]
+    if (!mobileLiveMapEl.value || mobileMap) return
+    mobileMap = new AMap.Map(mobileLiveMapEl.value, {
+      zoom: 14,
+      center: new AMap.LngLat(end[0], end[1]),
+      viewMode: '2D',
+      resizeEnable: true
+    })
+    mobileEndMarker = new AMap.Marker({
+      position: new AMap.LngLat(end[0], end[1]),
+      content: liveMarkerHtml('终', '#16A34A'),
+      anchor: 'bottom-center',
+      title: '配送终点'
+    })
+    mobileMap.add(mobileEndMarker)
+
+    let pts: [number, number][] | null = null
+    try {
+      const raw = sessionStorage.getItem(`delivery-track-route-${info.taskId}`)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed) && parsed.length >= 2) {
+          pts = parsed.map((p: any) => [Number(p[0]), Number(p[1])] as [number, number])
+        }
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    if (!pts) {
+      pts = await buildRouteForTask({
+        orderId: order.value?.id,
+        deliveryNo: info.deliveryNo,
+        deliveryAddress: info.deliveryAddress,
+        longitude: info.longitude ?? order.value?.longitude,
+        latitude: info.latitude ?? order.value?.latitude
+      })
+    }
+    if (pts.length >= 2) {
+      mobileStartMarker = new AMap.Marker({
+        position: new AMap.LngLat(pts[0][0], pts[0][1]),
+        content: liveMarkerHtml('起', '#67C23A'),
+        anchor: 'bottom-center',
+        title: '取货点'
+      })
+      mobilePlannedLine = new AMap.Polyline({
+        path: pts.map((p) => new AMap.LngLat(p[0], p[1])),
+        strokeColor: '#94a3b8',
+        strokeWeight: 4,
+        strokeOpacity: 0.9,
+        strokeStyle: 'dashed',
+        strokeDasharray: [8, 8],
+        lineJoin: 'round',
+        lineCap: 'round',
+        zIndex: 40,
+        showDir: false
+      })
+      mobileMap.add([mobileStartMarker, mobilePlannedLine])
+      mobileMap.resize()
+      mobileMap.setFitView([mobileStartMarker, mobileEndMarker, mobilePlannedLine])
+    }
+    updateMobileMap()
+  } finally {
+    mobileMapInitializing = false
+  }
+}
+
+const loadMobileDelivery = async () => {
+  if (!order.value) return
+  try {
+    const res = await getMyOrderDelivery(String(order.value.id))
+    const data = res.data.data
+    deliveryInfo.value = data
+    liveTracks.value = data?.tracks || []
+    updateMobileMap()
+    if (showLiveMap.value) {
+      await ensureMobileMap()
+    }
+    if (data?.orderStatus != null && data.orderStatus !== order.value.orderStatus) {
+      await refreshDetailSilent()
+    }
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+const pollMobileDelivery = async () => {
+  if (mobilePollBusy || !order.value) return
+  mobilePollBusy = true
+  try {
+    await loadMobileDelivery()
+  } finally {
+    mobilePollBusy = false
+  }
+}
+
+const startMobilePolling = () => {
+  stopMobilePolling()
+  mobilePollTimer = setInterval(() => {
+    pollMobileDelivery()
+  }, 2000)
+}
+
+const stopMobilePolling = () => {
+  if (mobilePollTimer) {
+    clearInterval(mobilePollTimer)
+    mobilePollTimer = null
+  }
+}
+
+const destroyMobileMap = () => {
+  if (mobileMap) {
+    mobileMap.destroy()
+    mobileMap = null
+  }
+  mobilePlannedLine = null
+  mobileTraveledLine = null
+  mobileCurrentMarker = null
+  mobileStartMarker = null
+  mobileEndMarker = null
 }
 
 const cancel = async () => {
@@ -180,7 +456,14 @@ const goBack = () => {
   }
 }
 
-onMounted(loadDetail)
+onMounted(() => {
+  loadDetail().then(() => startMobilePolling())
+})
+
+onUnmounted(() => {
+  stopMobilePolling()
+  destroyMobileMap()
+})
 </script>
 
 <style scoped>
@@ -266,6 +549,14 @@ onMounted(loadDetail)
   display: inline-flex;
   align-items: center;
   gap: 2px;
+}
+
+.m-live-map {
+  width: 100%;
+  height: 220px;
+  border-radius: 10px;
+  overflow: hidden;
+  margin-top: 8px;
 }
 
 .m-detail__actions {

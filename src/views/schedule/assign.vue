@@ -183,9 +183,9 @@ onMounted(() => {
         <el-form-item label="配送人员" required>
           <el-select v-model="assignForm.assigneeId" placeholder="请选择配送人员" style="width: 100%">
             <el-option 
-              v-for="person in deliveryPersons.filter(p => p.status === 0)" 
+              v-for="person in deliveryPersons" 
               :key="person.id" 
-              :label="`${person.personName} (当前${person.currentTaskCount}个任务)`"
+              :label="`${person.personName}（${personStatusText(person.status)}，当前${person.currentTaskCount ?? 0}个任务）`"
               :value="person.id"
             />
           </el-select>

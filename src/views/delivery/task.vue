@@ -6,6 +6,7 @@ import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getDeliveryTaskList, startDelivery, completeDelivery, reportException } from '@/api/delivery'
+import { buildRouteForTask } from '@/utils/routePlanner'
 
 const router = useRouter()
 const loading = ref(false)
@@ -77,10 +78,21 @@ const handleReset = () => {
 const handleStart = async (row: DeliveryTask) => {
   try {
     await ElMessageBox.confirm('确定开始配送吗？', '提示', { type: 'info' })
-    await startDelivery(row.id)
+  } catch (e) {
+    return
+  }
+  try {
+    /* 先按地图规划路线，开始后服务端会沿该路线以 60km/h 自动推进位置 */
+    const routePoints = await buildRouteForTask(row)
+    try {
+      sessionStorage.setItem(`delivery-track-route-${row.id}`, JSON.stringify(routePoints))
+    } catch (e) { /* ignore */ }
+    await startDelivery(row.id, routePoints)
     ElMessage.success('已开始配送')
     fetchTaskList()
-  } catch (e) {}
+  } catch (e) {
+    /* 错误已统一提示 */
+  }
 }
 
 /* 完成配送 */

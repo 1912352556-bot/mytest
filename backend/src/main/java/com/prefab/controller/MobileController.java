@@ -5,8 +5,10 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.prefab.common.PageResult;
 import com.prefab.common.Result;
 import com.prefab.dto.OrderDTO;
+import com.prefab.dto.StartDeliveryRequest;
 import com.prefab.entity.*;
 import com.prefab.mapper.*;
+import com.prefab.service.DeliverySimulationService;
 import com.prefab.service.OrderService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -55,6 +57,8 @@ public class MobileController {
     private final ScheduleTaskMapper scheduleTaskMapper;
     private final OrderService orderService;
     private final com.prefab.service.AutoDispatchService autoDispatchService;
+    private final DeliveryTrackMapper deliveryTrackMapper;
+    private final DeliverySimulationService deliverySimulationService;
 
     // ==================== 通用 ====================
 
@@ -266,6 +270,55 @@ public class MobileController {
         }
     }
 
+    @Operation(summary = "客户查看订单配送实时位置（仅自己的订单）")
+    @GetMapping("/customer/orders/{id}/delivery")
+    public Result<Map<String, Object>> myOrderDelivery(@PathVariable Long id, HttpServletRequest request) {
+        Result<Void> denied = requireRole(request, ROLE_CUSTOMER);
+        if (denied != null) {
+            return Result.fail(denied.getMsg());
+        }
+        Long userId = currentUserId(request);
+        Order order = orderMapper.selectById(id);
+        if (order == null) {
+            return Result.fail("订单不存在");
+        }
+        if (!java.util.Objects.equals(order.getCreatorId(), userId)) {
+            return Result.fail("无权查看该订单");
+        }
+        List<DeliveryTask> taskList = deliveryTaskMapper.selectList(new LambdaQueryWrapper<DeliveryTask>()
+                .eq(DeliveryTask::getOrderId, id)
+                .orderByDesc(DeliveryTask::getId)
+                .last("limit 1"));
+        if (taskList.isEmpty()) {
+            return Result.success(null);
+        }
+        DeliveryTask task = taskList.get(0);
+        fillTaskOrderInfo(task);
+        if (task.getDeliveryPersonId() != null) {
+            DeliveryPerson person = deliveryPersonMapper.selectById(task.getDeliveryPersonId());
+            if (person != null) {
+                task.setDeliveryPersonName(person.getPersonName());
+            }
+        }
+        List<DeliveryTrack> tracks = deliveryTrackMapper.selectList(new LambdaQueryWrapper<DeliveryTrack>()
+                .eq(DeliveryTrack::getDeliveryTaskId, task.getId())
+                .orderByAsc(DeliveryTrack::getRecordTime)
+                .orderByAsc(DeliveryTrack::getId));
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("taskId", task.getId());
+        data.put("deliveryNo", task.getDeliveryNo());
+        data.put("deliveryStatus", task.getDeliveryStatus());
+        data.put("deliveryPersonName", task.getDeliveryPersonName());
+        data.put("pickupTime", task.getPickupTime());
+        data.put("deliveryTime", task.getDeliveryTime());
+        data.put("deliveryAddress", task.getDeliveryAddress());
+        data.put("longitude", order.getLongitude());
+        data.put("latitude", order.getLatitude());
+        data.put("orderStatus", order.getOrderStatus());
+        data.put("tracks", tracks);
+        return Result.success(data);
+    }
+
     // ==================== 配送员：我的配送任务 ====================
 
     @Operation(summary = "配送员任务列表（仅自己的任务）")
@@ -317,7 +370,9 @@ public class MobileController {
     @Operation(summary = "开始配送")
     @PutMapping("/courier/tasks/{id}/start")
     @Transactional(rollbackFor = Exception.class)
-    public Result<Void> startDelivery(@PathVariable Long id, HttpServletRequest request) {
+    public Result<Void> startDelivery(@PathVariable Long id,
+                                      @RequestBody(required = false) StartDeliveryRequest body,
+                                      HttpServletRequest request) {
         Result<Void> denied = requireRole(request, ROLE_DELIVERY);
         if (denied != null) {
             return Result.fail(denied.getMsg());
@@ -348,6 +403,8 @@ public class MobileController {
         }
         person.setStatus(1);
         deliveryPersonMapper.updateById(person);
+        /* 自动出发：服务端按地图路线以 60km/h 推进位置，到达后自动完成 */
+        deliverySimulationService.start(id, body != null ? body.getRoutePoints() : null);
         return Result.success();
     }
 
@@ -370,6 +427,7 @@ public class MobileController {
         if (!Integer.valueOf(1).equals(task.getDeliveryStatus())) {
             return Result.fail("请先开始配送再确认送达");
         }
+        deliverySimulationService.stop(task.getId());
 
         LocalDateTime now = LocalDateTime.now();
         task.setDeliveryStatus(2);
@@ -420,6 +478,7 @@ public class MobileController {
         if (Integer.valueOf(2).equals(task.getDeliveryStatus())) {
             return Result.fail("已送达的任务不能上报异常");
         }
+        deliverySimulationService.stop(task.getId());
         String reason = body != null && StringUtils.hasText(body.get("remark"))
                 ? body.get("remark") : "配送异常";
 

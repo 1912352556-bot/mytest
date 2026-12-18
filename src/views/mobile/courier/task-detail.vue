@@ -106,6 +106,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { showConfirmDialog, showToast } from 'vant'
 import { completeMyTask, getMyTaskDetail, startMyTask } from '@/api/mobile'
 import { DELIVERY_STATUS_TEXT, expectedHint, formatTime } from '@/utils/mobileStatus'
+import { buildRouteForTask } from '@/utils/routePlanner'
 
 const route = useRoute()
 const router = useRouter()
@@ -143,7 +144,12 @@ const loadDetail = async () => {
 const start = async () => {
   if (!task.value) return
   try {
-    await startMyTask(task.value.id)
+    /* 按地图规划路线，开始后服务端自动沿路线推进位置并在到达后自动送达 */
+    const routePoints = await buildRouteForTask(task.value)
+    try {
+      sessionStorage.setItem(`delivery-track-route-${task.value.id}`, JSON.stringify(routePoints))
+    } catch (e) { /* ignore */ }
+    await startMyTask(task.value.id, routePoints)
     showToast('已开始配送')
     loadDetail()
   } catch (error) {

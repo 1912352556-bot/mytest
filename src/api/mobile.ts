@@ -65,6 +65,25 @@ export const cancelMyOrder = (id: string, reason?: string) =>
     data: { reason }
   })
 
+/** 我的订单配送实时位置 */
+export const getMyOrderDelivery = (id: string) =>
+  request<Result<{
+    taskId: string
+    deliveryNo: string
+    deliveryStatus: number
+    deliveryPersonName?: string
+    pickupTime?: string
+    deliveryTime?: string
+    deliveryAddress?: string
+    longitude?: number
+    latitude?: number
+    orderStatus?: number
+    tracks: DeliveryTrack[]
+  } | null>>({
+    url: `/mobile/customer/orders/${id}/delivery`,
+    method: 'get'
+  })
+
 /* ==================== 配送员 ==================== */
 
 /** 我的配送任务列表 */
@@ -83,10 +102,13 @@ export const getMyTaskDetail = (id: string) =>
   })
 
 /** 开始配送 */
-export const startMyTask = (id: string) =>
+export const startMyTask = (id: string, routePoints?: Array<[number, number]>) =>
   request<Result<void>>({
     url: `/mobile/courier/tasks/${id}/start`,
-    method: 'put'
+    method: 'put',
+    data: routePoints
+      ? { routePoints: routePoints.map((p) => ({ longitude: p[0], latitude: p[1] })) }
+      : undefined
   })
 
 /** 完成配送 */

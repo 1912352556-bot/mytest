@@ -394,6 +394,7 @@ declare interface DeliveryTask {
 declare interface DeliveryTaskQuery extends PageQuery {
   deliveryNo?: string
   orderNo?: string
+  orderId?: string
   deliveryPersonId?: string
   deliveryStatus?: number
   startTime?: string

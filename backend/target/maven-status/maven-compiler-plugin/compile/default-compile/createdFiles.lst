@@ -5,10 +5,13 @@ com\prefab\entity\OrderItem.class
 com\prefab\mapper\InventoryRecordMapper.class
 com\prefab\entity\DishCategory.class
 com\prefab\controller\OrderController$OrderItemRequest.class
+com\prefab\dto\StartDeliveryRequest.class
 com\prefab\entity\InventoryRecord.class
+com\prefab\mapper\DeliveryTrackMapper.class
 com\prefab\service\AutoDispatchService$DispatchResult.class
 com\prefab\entity\ScheduleTask.class
 com\prefab\service\AutoDispatchService.class
+com\prefab\controller\DeliveryController$ReportLocationRequest.class
 com\prefab\service\OrderService.class
 com\prefab\dto\OrderDTO.class
 com\prefab\controller\ScheduleController$AssignRequest.class
@@ -42,6 +45,7 @@ com\prefab\vo\OrderVO$OrderItemVO.class
 com\prefab\common\PageResult.class
 com\prefab\controller\OrderController$CreateOrderRequest.class
 com\prefab\entity\DeliveryPerson.class
+com\prefab\entity\DeliveryTrack.class
 com\prefab\controller\DeliveryController.class
 com\prefab\mapper\OrderItemMapper.class
 com\prefab\controller\OrderController$ImportResult.class
@@ -58,12 +62,15 @@ com\prefab\controller\InventoryController$StockChangeRequest.class
 com\prefab\controller\OrderController$CancelRequest.class
 com\prefab\controller\ScheduleController.class
 com\prefab\entity\User.class
+com\prefab\service\DeliverySimulationService$SimState.class
+com\prefab\dto\RoutePoint.class
 com\prefab\entity\DictData.class
 com\prefab\common\Result.class
 com\prefab\vo\UserVO.class
 com\prefab\vo\DashboardVO.class
 com\prefab\entity\DictType.class
 com\prefab\controller\OrderController.class
+com\prefab\service\DeliverySimulationService.class
 com\prefab\controller\MobileController.class
 com\prefab\mapper\DictDataMapper.class
 com\prefab\service\impl\UserServiceImpl.class

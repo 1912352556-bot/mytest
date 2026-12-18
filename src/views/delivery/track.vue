@@ -1,11 +1,22 @@
 <script setup lang="ts">
 /**
  * 配送轨迹页面
+ *
+ * 实时位置与已走路径均来自后端轨迹表（t_delivery_track）：
+ * - 开始配送后，服务端按地图规划路线持续推进配送员位置（60km/h）
+ * - 页面每 2 秒拉取一次轨迹与任务状态，绿色实线为已走过路径，灰色虚线为规划路线，蓝色圆点为当前位置
+ * - 到达终点后后端自动把任务/订单更新为「已送达 / 已完成」，页面同步刷新
  */
 import { ref, onMounted, computed, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getDeliveryTaskDetail, getDeliveryTrack } from '@/api/delivery'
+import {
+  buildRouteForTask,
+  calculateDistanceKm,
+  generateFixedStart,
+  resolveTaskDestination
+} from '@/utils/routePlanner'
 
 const router = useRouter()
 const route = useRoute()
@@ -15,15 +26,52 @@ const taskDetail = ref<DeliveryTask | null>(null)
 const trackList = ref<DeliveryTrack[]>([])
 const mapContainer = ref<HTMLElement>()
 const mapLoaded = ref(false)
+const mapLoading = ref(true)
+const mapFailed = ref(false)
+
+const totalKm = ref(0)
+const traveledKm = ref(0)
+const remainingKm = ref(0)
+const progressPercent = ref(0)
+const lastUpdateTime = ref('-')
+const lastPositionText = ref('-')
 
 let mapInstance: any = null
-let pathLine: any = null
+let plannedLine: any = null
+let traveledLine: any = null
+let currentMarker: any = null
 let startMarker: any = null
 let endMarker: any = null
 
+let routePoints: [number, number][] = []
+let routeCumDist: number[] = []
+let routeTotalKm = 0
+
+const POLL_MS = 2000
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let pollBusy = false
+let mapInitializing = false
+let mapLoadTimer: ReturnType<typeof setTimeout> | null = null
+const STORAGE_KEY = 'delivery-track-route'
+
 const taskId = computed(() => route.params.id as string)
 
-/* 获取配送任务详情 */
+const reversedTracks = computed(() => [...trackList.value].reverse().slice(0, 30))
+
+const statusText = (status: number) => {
+  const map: Record<number, string> = { 0: '待取货', 1: '配送中', 2: '已送达', 3: '异常' }
+  return map[status] || '未知'
+}
+
+const statusTagType = (status: number) => {
+  const map: Record<number, string> = { 0: 'warning', 1: 'primary', 2: 'success', 3: 'danger' }
+  return map[status] || 'info'
+}
+
+const goBack = () => {
+  router.push('/delivery/task')
+}
+
 const fetchTaskDetail = async () => {
   if (!taskId.value) return
   loading.value = true
@@ -38,7 +86,16 @@ const fetchTaskDetail = async () => {
   }
 }
 
-/* 获取配送轨迹 */
+const refreshTaskStatus = async () => {
+  if (!taskId.value) return
+  try {
+    const res = await getDeliveryTaskDetail(taskId.value)
+    taskDetail.value = res.data.data
+  } catch (error) {
+    /* 忽略轮询错误 */
+  }
+}
+
 const fetchTrack = async () => {
   if (!taskId.value) return
   try {
@@ -46,338 +103,347 @@ const fetchTrack = async () => {
     trackList.value = res.data.data || []
   } catch (error) {
     console.error('获取配送轨迹失败:', error)
-    trackList.value = []
   }
 }
 
-/* 状态文本 */
-const statusText = (status: number) => {
-  const map: Record<number, string> = { 0: '待取货', 1: '配送中', 2: '已送达', 3: '异常' }
-  return map[status] || '未知'
-}
-
-const goBack = () => {
-  router.push('/delivery/task')
-}
-
-/**
- * 生成固定起点 - 基于订单ID生成确定性随机数
- */
-const generateFixedStart = (endLng: number, endLat: number, seed: string): [number, number] => {
-  // 使用订单ID作为种子，生成固定的随机数
-  const hashCode = (str: string) => {
-    let hash = 0
-    for (let i = 0; i < str.length; i++) {
-      const char = str.charCodeAt(i)
-      hash = ((hash << 5) - hash) + char
-      hash = hash & hash
+/* 缓存开始配送时前端传给后端的路线，保证轨迹页与后端推进路线一致 */
+const loadCachedRoute = (id: string): [number, number][] | null => {
+  try {
+    const raw = sessionStorage.getItem(`${STORAGE_KEY}-${id}`)
+    if (!raw) return null
+    const pts = JSON.parse(raw)
+    if (Array.isArray(pts) && pts.length >= 2) {
+      return pts.map((p: any) => [Number(p[0]), Number(p[1])] as [number, number])
     }
-    return Math.abs(hash)
+  } catch (e) {
+    /* ignore */
   }
+  return null
+}
 
-  // 生成固定的距离和角度
-  const seedNum = hashCode(seed)
-  const distanceKm = 1 + (seedNum % 400) / 100 // 1-5公里
-  const angle = (seedNum % 360) // 0-360度
-
-  // 地球半径（公里）
-  const earthRadius = 6371
-
-  // 转换为弧度
-  const radLat = (endLat * Math.PI) / 180
-  const radLng = (endLng * Math.PI) / 180
-  const radAngle = (angle * Math.PI) / 180
-
-  // 计算起点坐标
-  const radDistance = distanceKm / earthRadius
-  const startLat = Math.asin(
-    Math.sin(radLat) * Math.cos(radDistance) +
-    Math.cos(radLat) * Math.sin(radDistance) * Math.cos(radAngle)
-  )
-  const startLng =
-    radLng +
-    Math.atan2(
-      Math.sin(radAngle) * Math.sin(radDistance) * Math.cos(radLat),
-      Math.cos(radDistance) - Math.sin(radLat) * Math.sin(startLat)
+const buildRouteMetrics = (pts: [number, number][]) => {
+  routePoints = pts
+  routeCumDist = [0]
+  for (let i = 1; i < pts.length; i++) {
+    routeCumDist.push(
+      routeCumDist[i - 1] + calculateDistanceKm(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1])
     )
-
-  return [
-    parseFloat(((startLng * 180) / Math.PI).toFixed(6)),
-    parseFloat(((startLat * 180) / Math.PI).toFixed(6))
-  ]
+  }
+  routeTotalKm = routeCumDist[routeCumDist.length - 1] || 0
+  totalKm.value = routeTotalKm
 }
 
-/**
- * 生成配送轨迹路径点
- */
-const generateTrackPoints = (startLng: number, startLat: number, endLng: number, endLat: number) => {
-  const points: [number, number][] = []
-  // 生成10-20个轨迹点
-  const numPoints = 10 + Math.floor(Math.random() * 11)
+const pointAtDistance = (dist: number): [number, number] => {
+  if (!routePoints.length) return [0, 0]
+  if (dist <= 0) return routePoints[0]
+  if (dist >= routeTotalKm) return routePoints[routePoints.length - 1]
+  let idx = 1
+  while (idx < routeCumDist.length && routeCumDist[idx] < dist) idx++
+  const d0 = routeCumDist[idx - 1]
+  const d1 = routeCumDist[idx]
+  const ratio = d1 > d0 ? (dist - d0) / (d1 - d0) : 0
+  const [lng1, lat1] = routePoints[idx - 1]
+  const [lng2, lat2] = routePoints[idx]
+  return [lng1 + (lng2 - lng1) * ratio, lat1 + (lat2 - lat1) * ratio]
+}
 
-  for (let i = 0; i <= numPoints; i++) {
-    const ratio = i / numPoints
-    // 基础路径（线性插值）
-    let lng = startLng + (endLng - startLng) * ratio
-    let lat = startLat + (endLat - startLat) * ratio
-
-    // 添加随机偏移，让路径看起来更自然
-    if (i > 0 && i < numPoints) {
-      const offset = 0.002 * Math.sin(i * 0.5) // 轻微的正弦波动
-      lng += offset
-      lat += offset * 0.5
+const distanceAlongRoute = (lng: number, lat: number): number => {
+  let bestDist = Infinity
+  let bestCum = 0
+  for (let i = 0; i < routePoints.length; i++) {
+    const d = calculateDistanceKm(lng, lat, routePoints[i][0], routePoints[i][1])
+    if (d < bestDist) {
+      bestDist = d
+      bestCum = routeCumDist[i] || 0
     }
+  }
+  return bestCum
+}
 
-    points.push([lng, lat])
+const buildPointMarkerHtml = (text: string, color: string) => `<div style="
+  width: 32px;
+  height: 32px;
+  background: ${color};
+  border-radius: 50% 50% 50% 0;
+  transform: rotate(-45deg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(0,0,0,0.3);
+  border: 2px solid #fff;
+"><span style="
+  color: #fff;
+  font-size: 14px;
+  font-weight: bold;
+  transform: rotate(45deg);
+">${text}</span></div>`
+
+const currentMarkerHtml = `<div style="
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: #2563eb;
+  border: 3px solid #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 0 0 5px rgba(37,99,235,0.25), 0 2px 6px rgba(0,0,0,0.35);
+">车</div>`
+
+const setCurrentMarker = (lng: number, lat: number) => {
+  if (!mapInstance) return
+  if (!currentMarker) {
+    currentMarker = new AMap.Marker({
+      position: new AMap.LngLat(lng, lat),
+      content: currentMarkerHtml,
+      anchor: 'center',
+      zIndex: 130,
+      title: '配送员当前位置'
+    })
+    mapInstance.add(currentMarker)
+  } else {
+    currentMarker.setPosition(new AMap.LngLat(lng, lat))
+  }
+}
+
+const updateMapFromTracks = () => {
+  const pts = trackList.value.map(
+    (t) => [Number(t.longitude), Number(t.latitude)] as [number, number]
+  )
+
+  if (mapInstance && pts.length >= 2) {
+    const path = pts.map((p) => new AMap.LngLat(p[0], p[1]))
+    if (!traveledLine) {
+      traveledLine = new AMap.Polyline({
+        path,
+        strokeColor: '#16a34a',
+        strokeWeight: 6,
+        strokeOpacity: 0.9,
+        lineJoin: 'round',
+        lineCap: 'round',
+        zIndex: 70
+      })
+      mapInstance.add(traveledLine)
+    } else {
+      traveledLine.setPath(path)
+    }
+  } else if (traveledLine && mapInstance) {
+    mapInstance.remove(traveledLine)
+    traveledLine = null
   }
 
-  return points
+  if (pts.length) {
+    const last = pts[pts.length - 1]
+    setCurrentMarker(last[0], last[1])
+  } else if (routePoints.length && taskDetail.value?.deliveryStatus === 1) {
+    const [lng, lat] = pointAtDistance(0)
+    setCurrentMarker(lng, lat)
+  } else if (currentMarker && mapInstance) {
+    mapInstance.remove(currentMarker)
+    currentMarker = null
+  }
+
+  let traveled = 0
+  for (let i = 1; i < pts.length; i++) {
+    traveled += calculateDistanceKm(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1])
+  }
+  traveledKm.value = traveled
+  if (routePoints.length && pts.length) {
+    const last = pts[pts.length - 1]
+    const along = distanceAlongRoute(last[0], last[1])
+    remainingKm.value = Math.max(0, routeTotalKm - along)
+    progressPercent.value = routeTotalKm > 0 ? Math.min(100, (along / routeTotalKm) * 100) : 0
+  } else {
+    remainingKm.value = routeTotalKm
+    progressPercent.value = 0
+  }
+  if (trackList.value.length) {
+    const latest = trackList.value[trackList.value.length - 1]
+    lastUpdateTime.value = latest.recordTime || '-'
+    lastPositionText.value =
+      latest.address ||
+      `${Number(latest.longitude).toFixed(5)}, ${Number(latest.latitude).toFixed(5)}`
+  } else {
+    lastUpdateTime.value = '-'
+    lastPositionText.value = '-'
+  }
 }
 
-/* 地理编码 - 根据地址获取坐标 */
-const geocodeAddress = (address: string): Promise<[number, number] | null> => {
-  return new Promise((resolve) => {
-    if (typeof AMap === 'undefined') {
-      resolve(null)
-      return
-    }
-
-    AMap.plugin('AMap.Geocoder', () => {
-      const geocoder = new AMap.Geocoder()
-      geocoder.getLocation(address, (status: string, result: any) => {
-        if (status === 'complete' && result.geocodes && result.geocodes.length > 0) {
-          const location = result.geocodes[0].location
-          resolve([location.getLng(), location.getLat()])
-        } else {
-          console.error('地理编码失败:', result)
-          resolve(null)
-        }
-      })
-    })
-  })
-}
-
-/* 初始化地图 - 使用驾车路线规划 */
 const initMap = async () => {
+  if (mapInitializing) return
+  mapLoading.value = true
+  mapFailed.value = false
   if (!mapContainer.value || typeof AMap === 'undefined') {
-    console.error('地图容器或SDK未加载')
+    mapLoading.value = false
+    mapFailed.value = true
     return
   }
+  mapInitializing = true
+  if (mapLoadTimer) {
+    clearTimeout(mapLoadTimer)
+    mapLoadTimer = null
+  }
+  try {
 
-  // 销毁旧地图
   if (mapInstance) {
     mapInstance.destroy()
     mapInstance = null
   }
+  plannedLine = null
+  traveledLine = null
+  currentMarker = null
+  startMarker = null
+  endMarker = null
+  routePoints = []
+  routeCumDist = []
+  routeTotalKm = 0
 
-  // 终点坐标
   let endLng: number
   let endLat: number
-  let center: [number, number]
-
-  // 优先使用已有的坐标，否则进行地理编码
-  if (taskDetail.value?.longitude && taskDetail.value?.latitude) {
-    endLng = taskDetail.value.longitude
-    endLat = taskDetail.value.latitude
-    center = [endLng, endLat]
-  } else if (taskDetail.value?.deliveryAddress) {
-    // 使用地理编码获取地址坐标
-    ElMessage.info('正在定位地址...')
-    const coords = await geocodeAddress(taskDetail.value.deliveryAddress)
-    if (coords) {
-      endLng = coords[0]
-      endLat = coords[1]
-      center = [endLng, endLat]
-      // 更新到任务详情中
-      taskDetail.value.longitude = endLng
-      taskDetail.value.latitude = endLat
-    } else {
-      // 地理编码失败，使用默认位置
-      ElMessage.warning('地址定位失败，使用默认位置')
-      center = [116.397428, 39.90923]
-      endLng = 116.397428
-      endLat = 39.90923
-    }
+  const dest = await resolveTaskDestination(taskDetail.value || {})
+  if (dest) {
+    endLng = dest[0]
+    endLat = dest[1]
   } else {
-    center = [116.397428, 39.90923]
+    ElMessage.warning('地址定位失败，使用默认位置')
     endLng = 116.397428
     endLat = 39.90923
   }
 
-  // 创建地图
+  const seed = taskDetail.value?.orderId?.toString() || taskDetail.value?.deliveryNo || 'default'
+  const start = generateFixedStart(endLng, endLat, seed)
+
   mapInstance = new AMap.Map(mapContainer.value, {
     zoom: 14,
-    center: new AMap.LngLat(center[0], center[1]),
-    viewMode: '2D'
+    center: new AMap.LngLat(endLng, endLat),
+    viewMode: '2D',
+    resizeEnable: true
   })
+  let completeFired = false
+  mapInstance.on('complete', () => {
+    completeFired = true
+    mapLoading.value = false
+    mapFailed.value = false
+    if (mapInstance) {
+      mapInstance.resize()
+    }
+  })
+  mapLoadTimer = setTimeout(() => {
+    if (!completeFired) {
+      mapLoading.value = false
+      mapFailed.value = true
+    }
+  }, 12000)
 
-  // 生成固定起点 - 使用订单ID作为种子，同一订单始终相同
-  const seed = taskDetail.value?.orderId?.toString() || taskDetail.value?.deliveryNo || 'default'
-  const [startLng, startLat] = generateFixedStart(endLng, endLat, seed)
-
-  // 添加起点和终点标记 - 使用自定义HTML内容
   startMarker = new AMap.Marker({
-    position: new AMap.LngLat(startLng, startLat),
-    content: `<div style="
-      width: 32px;
-      height: 32px;
-      background: #67C23A;
-      border-radius: 50% 50% 50% 0;
-      transform: rotate(-45deg);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      box-shadow: 0 2px 6px rgba(0,0,0,0.3);
-      border: 2px solid #fff;
-    "><span style="
-      color: #fff;
-      font-size: 14px;
-      font-weight: bold;
-      transform: rotate(45deg);
-    ">起</span></div>`,
+    position: new AMap.LngLat(start[0], start[1]),
+    content: buildPointMarkerHtml('起', '#67C23A'),
     title: '取货点',
-    offset: new AMap.Pixel(-16, -32)
+    anchor: 'bottom-center'
   })
-
   endMarker = new AMap.Marker({
     position: new AMap.LngLat(endLng, endLat),
-    content: `<div style="
-      width: 32px;
-      height: 32px;
-      background: #16A34A;
-      border-radius: 50% 50% 50% 0;
-      transform: rotate(-45deg);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      box-shadow: 0 2px 6px rgba(0,0,0,0.3);
-      border: 2px solid #fff;
-    "><span style="
-      color: #fff;
-      font-size: 14px;
-      font-weight: bold;
-      transform: rotate(45deg);
-    ">终</span></div>`,
+    content: buildPointMarkerHtml('终', '#16A34A'),
     title: '配送终点',
-    offset: new AMap.Pixel(-16, -32)
+    anchor: 'bottom-center'
   })
-
   mapInstance.add([startMarker, endMarker])
 
-  // 使用驾车路线规划获取实际道路路径
-  AMap.plugin('AMap.Driving', () => {
-    const driving = new AMap.Driving({
-      map: mapInstance,
-      showTraffic: false,
-      hideMarkers: true // 隐藏默认标记
-    })
+  /* 优先使用开始配送时传入后端的路线（保证与后端推进路线一致），否则重新规划 */
+  let pts = loadCachedRoute(taskId.value)
+  if (!pts) {
+    pts = await buildRouteForTask(taskDetail.value || {})
+  }
+  buildRouteMetrics(pts)
 
-    driving.search(
-      new AMap.LngLat(startLng, startLat),
-      new AMap.LngLat(endLng, endLat),
-      { waypoints: [] },
-      (status: string, result: any) => {
-        if (status === 'complete' && result.routes && result.routes.length > 0) {
-          // 获取实际路线
-          const route = result.routes[0]
-          const distance = (route.distance / 1000).toFixed(2)
-          const time = Math.round(route.time / 60)
-
-          // 添加信息窗体
-          const startInfo = new AMap.InfoWindow({
-            content: `<div style="padding:8px;"><b>取货点</b>距终点约${distance}公里</div>`
-          })
-          startInfo.open(mapInstance, new AMap.LngLat(startLng, startLat))
-
-          const endInfo = new AMap.InfoWindow({
-            content: `<div style="padding:8px;"><b>配送终点</b><br/>${taskDetail.value?.deliveryAddress || '客户地址'}<br/>预计${time}分钟</div>`
-          })
-          endInfo.open(mapInstance, new AMap.LngLat(endLng, endLat))
-
-          // 更新距离信息
-          if (taskDetail.value) {
-            taskDetail.value.distance = distance
-            taskDetail.value.estimatedTime = time
-          }
-        } else {
-          // 路线规划失败，使用备用直线
-          console.warn('驾车路线规划失败，使用备用直线')
-          const backupPath = [
-            new AMap.LngLat(startLng, startLat),
-            new AMap.LngLat(endLng, endLat)
-          ]
-          pathLine = new AMap.Polyline({
-            path: backupPath,
-            strokeColor: '#16A34A',
-            strokeWeight: 6,
-            strokeOpacity: 0.8
-          })
-          mapInstance.add(pathLine)
-
-          const startInfo = new AMap.InfoWindow({
-            content: `<div style="padding:8px;"><b>取货点</b>`
-          })
-          startInfo.open(mapInstance, new AMap.LngLat(startLng, startLat))
-
-          const endInfo = new AMap.InfoWindow({
-            content: `<div style="padding:8px;"><b>配送终点</b><br/>${taskDetail.value?.deliveryAddress || '客户地址'}</div>`
-          })
-          endInfo.open(mapInstance, new AMap.LngLat(endLng, endLat))
-        }
-
-        // 调整视野
-        mapInstance.setFitView()
-        mapLoaded.value = true
-      }
-    )
+  plannedLine = new AMap.Polyline({
+    path: pts.map((p) => new AMap.LngLat(p[0], p[1])),
+    strokeColor: '#94a3b8',
+    strokeWeight: 5,
+    strokeOpacity: 0.9,
+    strokeStyle: 'dashed',
+    strokeDasharray: [10, 10],
+    lineJoin: 'round',
+    lineCap: 'round',
+    zIndex: 40,
+    showDir: false
   })
+  mapInstance.add(plannedLine)
+  mapInstance.resize()
+  mapInstance.setFitView([startMarker, endMarker, plannedLine])
+  mapLoaded.value = true
+  updateMapFromTracks()
+  } finally {
+    mapInitializing = false
+  }
 }
 
-/**
- * 计算两点之间的距离（公里）
- */
-const calculateDistance = (lng1: number, lat1: number, lng2: number, lat2: number) => {
-  const R = 6371 // 地球半径（公里）
-  const dLat = ((lat2 - lat1) * Math.PI) / 180
-  const dLng = ((lng2 - lng1) * Math.PI) / 180
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) *
-    Math.sin(dLng / 2) * Math.sin(dLng / 2)
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
-  return R * c
+/* 重新加载地图（地图瓦片加载失败或渲染异常时手动重试） */
+const reloadMap = async () => {
+  await initMap()
+}
+
+/* 轮询：拉取轨迹 + 任务状态（到达后后端自动改为已送达） */
+const poll = async () => {
+  if (pollBusy) return
+  pollBusy = true
+  try {
+    await fetchTrack()
+    await refreshTaskStatus()
+    updateMapFromTracks()
+  } finally {
+    pollBusy = false
+  }
+}
+
+const startPolling = () => {
+  stopPolling()
+  pollTimer = setInterval(() => {
+    poll()
+  }, POLL_MS)
+}
+
+const stopPolling = () => {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
 }
 
 onMounted(async () => {
   await fetchTaskDetail()
   await fetchTrack()
-  // 延迟初始化地图
-  setTimeout(initMap, 300)
+  await initMap()
+  startPolling()
 })
 
 onUnmounted(() => {
+  stopPolling()
+  if (mapLoadTimer) {
+    clearTimeout(mapLoadTimer)
+    mapLoadTimer = null
+  }
   if (mapInstance) {
     mapInstance.destroy()
     mapInstance = null
   }
 })
 
-// 监听路由参数变化，重新加载数据
 watch(() => route.params.id, async (newId) => {
   if (newId) {
-    // 销毁旧地图
+    stopPolling()
     if (mapInstance) {
       mapInstance.destroy()
       mapInstance = null
     }
     mapLoaded.value = false
-
-    // 重新获取数据
     await fetchTaskDetail()
     await fetchTrack()
-
-    // 重新初始化地图
-    setTimeout(initMap, 300)
+    await initMap()
+    startPolling()
   }
 })
 </script>
@@ -392,13 +458,12 @@ watch(() => route.params.id, async (newId) => {
         </div>
       </template>
 
-      <!-- 配送任务信息 -->
       <template v-if="taskDetail">
         <el-descriptions :column="3" border class="mb20">
           <el-descriptions-item label="配送编号">{{ taskDetail.deliveryNo }}</el-descriptions-item>
           <el-descriptions-item label="订单编号">{{ taskDetail.orderNo }}</el-descriptions-item>
           <el-descriptions-item label="配送状态">
-            <el-tag>{{ statusText(taskDetail.deliveryStatus) }}</el-tag>
+            <el-tag :type="statusTagType(taskDetail.deliveryStatus)">{{ statusText(taskDetail.deliveryStatus) }}</el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="配送员">{{ taskDetail.deliveryPersonName }}</el-descriptions-item>
           <el-descriptions-item label="客户">{{ taskDetail.customerName }}</el-descriptions-item>
@@ -406,38 +471,64 @@ watch(() => route.params.id, async (newId) => {
           <el-descriptions-item label="配送地址" :span="3">{{ taskDetail.deliveryAddress }}</el-descriptions-item>
           <el-descriptions-item label="取货时间">{{ taskDetail.pickupTime || '-' }}</el-descriptions-item>
           <el-descriptions-item label="送达时间">{{ taskDetail.deliveryTime || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="期望送达">{{ taskDetail.expectedDeliveryTime || '-' }}</el-descriptions-item>
         </el-descriptions>
       </template>
 
-      <!-- 地图轨迹 -->
-      <el-divider content-position="left">轨迹地图</el-divider>
-      <div ref="mapContainer" class="track-map"></div>
-      <div class="route-info" v-if="taskDetail?.distance">
-        <el-tag type="success">预计距离：{{ taskDetail.distance }} 公里</el-tag>
-        <el-tag type="primary">预计时间：{{ taskDetail.estimatedTime }} 分钟</el-tag>
-      </div>
-      <div class="map-legend">
-        <span class="legend-item"><span class="dot start"></span> 取货点</span>
-        <span class="legend-item"><span class="dot end"></span> 配送终点（客户地址）</span>
-        <span class="legend-item"><span class="line"></span> 配送路线</span>
+      <el-divider content-position="left">实时位置与轨迹</el-divider>
+
+      <div class="live-bar">
+        <div class="live-bar__status">
+          <el-tag :type="taskDetail ? statusTagType(taskDetail.deliveryStatus) : 'info'">
+            {{ taskDetail ? statusText(taskDetail.deliveryStatus) : '-' }}
+          </el-tag>
+        </div>
+        <div class="live-bar__stats">
+          <span>已行驶：<b>{{ traveledKm.toFixed(2) }}</b> km</span>
+          <span>剩余：<b>{{ remainingKm.toFixed(2) }}</b> km</span>
+          <span>规划全程：<b>{{ totalKm.toFixed(2) }}</b> km</span>
+          <span>进度：<b>{{ progressPercent.toFixed(0) }}%</b></span>
+          <el-button size="small" link type="primary" @click="reloadMap">重新加载地图</el-button>
+        </div>
       </div>
 
-      <!-- 轨迹时间线 -->
-      <!-- <el-divider content-position="left">配送轨迹</el-divider>
+      <div class="track-map-wrap">
+        <div ref="mapContainer" class="track-map"></div>
+        <div v-if="mapLoading" class="map-overlay">地图加载中...</div>
+        <div v-else-if="mapFailed" class="map-overlay map-overlay--error">
+          <span>地图加载失败，请检查网络后重试</span>
+          <el-button size="small" type="primary" @click="reloadMap">重新加载</el-button>
+        </div>
+      </div>
+
+      <div class="live-info">
+        <span>当前位置：{{ lastPositionText }}</span>
+        <span>最近上报：{{ lastUpdateTime }}</span>
+      </div>
+
+      <div class="map-legend">
+        <span class="legend-item"><span class="dot start"></span> 取货点</span>
+        <span class="legend-item"><span class="dot end"></span> 配送终点</span>
+        <span class="legend-item"><span class="dot current"></span> 配送员当前位置</span>
+        <span class="legend-item"><span class="line traveled"></span> 已走过路径</span>
+        <span class="legend-item"><span class="line planned"></span> 规划路线</span>
+      </div>
+
+      <el-divider content-position="left">轨迹记录（{{ trackList.length }}）</el-divider>
       <el-timeline v-if="trackList.length > 0">
         <el-timeline-item
-          v-for="track in trackList"
+          v-for="track in reversedTracks"
           :key="track.id"
           :timestamp="track.recordTime"
           placement="top"
         >
-          <el-card shadow="never">
-            <p><el-icon><Location /></el-icon> {{ track.address || '未知位置' }}</p>
-            <p class="coordinates">经度: {{ track.longitude }}, 纬度: {{ track.latitude }}</p>
-          </el-card>
+          <p class="track-address">{{ track.address || '配送途中' }}</p>
+          <p class="coordinates">
+            经度 {{ Number(track.longitude).toFixed(5) }}，纬度 {{ Number(track.latitude).toFixed(5) }}
+          </p>
         </el-timeline-item>
       </el-timeline>
-      <el-empty v-else description="暂无轨迹数据" /> -->
+      <el-empty v-else description="暂无轨迹数据" />
     </el-card>
   </div>
 </template>
@@ -452,26 +543,75 @@ watch(() => route.params.id, async (newId) => {
   }
   .mb20 { margin-bottom: 20px; }
   .coordinates { color: #909399; font-size: 12px; margin-top: 4px; }
+  .track-address { margin: 0; font-size: 13px; }
+
+  .live-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 12px;
+
+    &__status {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    &__stats {
+      display: flex;
+      gap: 18px;
+      font-size: 13px;
+      color: #606266;
+
+      b { color: #16a34a; }
+    }
+  }
 
   .track-map {
     width: 100%;
-    height: 400px;
+    height: 420px;
     border: 1px solid #e4e7ed;
     border-radius: 4px;
-    margin-bottom: 16px;
+    margin-bottom: 12px;
   }
 
-  .route-info {
+  .track-map-wrap {
+    position: relative;
+    margin-bottom: 12px;
+    .track-map { margin-bottom: 0; }
+  }
+
+  .map-overlay {
+    position: absolute;
+    inset: 0;
     display: flex;
-    gap: 16px;
-    margin-bottom: 16px;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    background: rgba(255, 255, 255, 0.86);
+    color: #606266;
+    font-size: 13px;
+    border-radius: 4px;
+    z-index: 20;
+    &--error { color: #f56c6c; }
+  }
+
+  .live-info {
+    display: flex;
+    gap: 24px;
+    font-size: 13px;
+    color: #606266;
+    margin-bottom: 8px;
   }
 
   .map-legend {
     display: flex;
-    gap: 24px;
-    margin-bottom: 20px;
-    font-size: 14px;
+    flex-wrap: wrap;
+    gap: 20px;
+    margin: 12px 0 20px;
+    font-size: 13px;
     color: #606266;
 
     .legend-item {
@@ -485,20 +625,22 @@ watch(() => route.params.id, async (newId) => {
       height: 12px;
       border-radius: 50%;
 
-      &.start {
-        background: #67C23A;
-      }
-
-      &.end {
-        background: #16A34A;
-      }
+      &.start { background: #67C23A; }
+      &.end { background: #16A34A; }
+      &.current { background: #2563eb; box-shadow: 0 0 0 3px rgba(37,99,235,0.2); }
     }
 
     .line {
-      width: 24px;
+      width: 26px;
       height: 4px;
-      background: #16A34A;
       border-radius: 2px;
+
+      &.traveled { background: #16a34a; }
+      &.planned {
+        background: transparent;
+        border-top: 2px dashed #94a3b8;
+        height: 0;
+      }
     }
   }
 }

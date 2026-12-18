@@ -2,11 +2,17 @@
 /**
  * 待调度订单页面
  */
-import { ref, onMounted } from 'vue'
+import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getPendingScheduleOrders } from '@/api/order'
-import { createScheduleTask, batchCreateScheduleTasks, autoAssignTasks } from '@/api/schedule'
+import {
+  createScheduleTask,
+  batchCreateScheduleTasks,
+  autoAssignTasks,
+  getAvailableDeliveryPersons,
+  assignTask
+} from '@/api/schedule'
 
 const router = useRouter()
 
@@ -42,20 +48,70 @@ const handleSelectionChange = (selection: Order[]) => {
   selectedOrders.value = selection
 }
 
-/* 单个调度 */
+/* 单个调度弹窗：选择配送员手动分配 */
+const assignDialogVisible = ref(false)
+const assignOrder = ref<Order | null>(null)
+const assignablePersons = ref<DeliveryPerson[]>([])
+const assignPersonsLoading = ref(false)
+const assignSubmitting = ref(false)
+const assignForm = reactive({
+  assigneeId: '' as string | number,
+  priority: 1,
+  remark: ''
+})
+
+const personStatusText = (status: number) => {
+  const map: Record<number, string> = { 0: '空闲', 1: '配送中', 2: '休息' }
+  return map[status] || '未知'
+}
+
+/* 打开调度弹窗 */
 const handleSchedule = async (row: Order) => {
+  assignOrder.value = row
+  assignForm.assigneeId = ''
+  assignForm.priority = 1
+  assignForm.remark = ''
+  assignDialogVisible.value = true
+  assignPersonsLoading.value = true
   try {
-    await ElMessageBox.confirm(`确定要为订单 ${row.orderNo} 创建调度任务吗？`, '提示', {
-      confirmButtonText: '确定',
-      cancelButtonText: '取消',
-      type: 'info'
+    const res = await getAvailableDeliveryPersons()
+    assignablePersons.value = res.data.data || []
+  } catch (e) {
+    assignablePersons.value = []
+  } finally {
+    assignPersonsLoading.value = false
+  }
+}
+
+/* 确认手动分配 */
+const handleConfirmAssign = async () => {
+  if (!assignOrder.value) return
+  if (!assignForm.assigneeId) {
+    ElMessage.warning('请选择配送员')
+    return
+  }
+  assignSubmitting.value = true
+  try {
+    /* 自动派单失败时会留下待分配任务，这里会复用已有任务；没有则新建 */
+    const taskRes = await createScheduleTask(assignOrder.value.id)
+    const task = taskRes.data.data
+    if (!task?.id) {
+      ElMessage.error('创建调度任务失败')
+      return
+    }
+    await assignTask({
+      taskId: task.id,
+      assigneeId: String(assignForm.assigneeId),
+      priority: assignForm.priority,
+      remark: assignForm.remark || undefined
     })
-    
-    await createScheduleTask(row.id)
-    ElMessage.success('调度任务创建成功')
+    ElMessage.success('分配成功')
+    assignDialogVisible.value = false
     fetchPendingOrders()
   } catch (e) {
-    /* 取消操作 */
+    /* 错误已由请求拦截器提示 */
+  } finally {
+    assignSubmitting.value = false
   }
 }
 
@@ -197,6 +253,57 @@ onMounted(() => {
 
       <el-empty v-if="pendingOrders.length === 0 && !loading" description="暂无待调度订单" />
     </el-card>
+
+    <!-- 手动调度弹窗 -->
+    <el-dialog v-model="assignDialogVisible" title="调度订单" width="520px">
+      <el-form :model="assignForm" label-width="90px">
+        <el-form-item label="订单编号">
+          <span>{{ assignOrder?.orderNo }}</span>
+        </el-form-item>
+        <el-form-item label="配送地址">
+          <span>{{ assignOrder?.deliveryAddress }}</span>
+        </el-form-item>
+        <el-form-item label="配送员" required>
+          <el-select
+            v-model="assignForm.assigneeId"
+            :loading="assignPersonsLoading"
+            placeholder="请选择配送员"
+            style="width: 100%"
+            no-data-text="暂无可用配送员（未绑定账号或正在休息）"
+          >
+            <el-option
+              v-for="person in assignablePersons"
+              :key="person.id"
+              :label="`${person.personName}（${personStatusText(person.status)}，当前${person.currentTaskCount ?? 0}个任务）`"
+              :value="person.id"
+            />
+          </el-select>
+          <div v-if="!assignPersonsLoading && assignablePersons.length === 0" class="assign-empty-tip">
+            没有可分配的配送员：配送员需先绑定登录账号并处于上班状态（未休息），可到「配送管理 → 配送人员」调整状态。
+          </div>
+        </el-form-item>
+        <el-form-item label="优先级">
+          <el-radio-group v-model="assignForm.priority">
+            <el-radio :value="1">高优先级</el-radio>
+            <el-radio :value="2">普通</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="备注">
+          <el-input v-model="assignForm.remark" type="textarea" :rows="2" placeholder="请输入备注（选填）" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="assignDialogVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="assignSubmitting"
+          :disabled="assignPersonsLoading || assignablePersons.length === 0"
+          @click="handleConfirmAssign"
+        >
+          确认分配
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -211,5 +318,6 @@ onMounted(() => {
   }
   .amount { color: #F56C6C; font-weight: 600; }
   .ml8 { margin-left: 8px; }
+  .assign-empty-tip { margin-top: 4px; font-size: 12px; color: #909399; line-height: 1.5; }
 }
 </style>
