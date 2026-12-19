@@ -147,6 +147,8 @@ public class DeliveryController {
             @RequestParam(required = false) Integer deliveryStatus,
             @RequestParam(required = false) Long deliveryPersonId,
             @RequestParam(required = false) Long orderId,
+            @RequestParam(required = false) String deliveryNo,
+            @RequestParam(required = false) String orderNo,
             HttpServletRequest request) {
         Integer role = currentRole(request);
         if (role == null) {
@@ -162,11 +164,23 @@ public class DeliveryController {
         } else if (role != 0 && role != 1) {
             return Result.fail("无权访问该功能");
         }
+        /* 配送编号 / 订单编号精确查询 */
+        Long filterOrderId = orderId;
+        if (StringUtils.hasText(orderNo)) {
+            Order matchedOrder = orderMapper.selectOne(new LambdaQueryWrapper<Order>()
+                    .eq(Order::getOrderNo, orderNo.trim())
+                    .last("limit 1"));
+            if (matchedOrder == null) {
+                return Result.success(new PageResult<>(new ArrayList<>(), 0L, (long) pageNum, (long) pageSize));
+            }
+            filterOrderId = matchedOrder.getId();
+        }
         Page<DeliveryTask> page = new Page<>(pageNum, pageSize);
         LambdaQueryWrapper<DeliveryTask> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(deliveryStatus != null, DeliveryTask::getDeliveryStatus, deliveryStatus)
                .eq(deliveryPersonId != null, DeliveryTask::getDeliveryPersonId, deliveryPersonId)
-               .eq(orderId != null, DeliveryTask::getOrderId, orderId)
+               .eq(filterOrderId != null, DeliveryTask::getOrderId, filterOrderId)
+               .eq(StringUtils.hasText(deliveryNo), DeliveryTask::getDeliveryNo, deliveryNo == null ? null : deliveryNo.trim())
                .orderByDesc(DeliveryTask::getCreateTime);
         Page<DeliveryTask> result = deliveryTaskMapper.selectPage(page, wrapper);
         
