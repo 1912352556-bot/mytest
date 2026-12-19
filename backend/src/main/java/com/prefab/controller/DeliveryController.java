@@ -15,9 +15,11 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
 
+import jakarta.servlet.http.HttpServletRequest;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * 配送管理控制器
@@ -47,7 +49,12 @@ public class DeliveryController {
             @RequestParam(defaultValue = "1") Integer pageNum,
             @RequestParam(defaultValue = "10") Integer pageSize,
             @RequestParam(required = false) String personName,
-            @RequestParam(required = false) Integer status) {
+            @RequestParam(required = false) Integer status,
+            HttpServletRequest request) {
+        String denied = staffDenied(request);
+        if (denied != null) {
+            return Result.fail(denied);
+        }
         Page<DeliveryPerson> page = new Page<>(pageNum, pageSize);
         LambdaQueryWrapper<DeliveryPerson> wrapper = new LambdaQueryWrapper<>();
         wrapper.like(StringUtils.hasText(personName), DeliveryPerson::getPersonName, personName)
@@ -59,14 +66,22 @@ public class DeliveryController {
 
     @Operation(summary = "获取配送人员详情")
     @GetMapping("/person/{id}")
-    public Result<DeliveryPerson> getPersonDetail(@PathVariable Long id) {
+    public Result<DeliveryPerson> getPersonDetail(@PathVariable Long id, HttpServletRequest request) {
+        String denied = staffDenied(request);
+        if (denied != null) {
+            return Result.fail(denied);
+        }
         DeliveryPerson person = deliveryPersonMapper.selectById(id);
         return Result.success(person);
     }
 
     @Operation(summary = "新增配送人员")
     @PostMapping("/person")
-    public Result<Void> addPerson(@RequestBody DeliveryPerson person) {
+    public Result<Void> addPerson(@RequestBody DeliveryPerson person, HttpServletRequest request) {
+        String denied = staffDenied(request);
+        if (denied != null) {
+            return Result.fail(denied);
+        }
         person.setStatus(0); // 空闲
         deliveryPersonMapper.insert(person);
         return Result.success();
@@ -74,21 +89,33 @@ public class DeliveryController {
 
     @Operation(summary = "更新配送人员")
     @PutMapping("/person")
-    public Result<Void> updatePerson(@RequestBody DeliveryPerson person) {
+    public Result<Void> updatePerson(@RequestBody DeliveryPerson person, HttpServletRequest request) {
+        String denied = staffDenied(request);
+        if (denied != null) {
+            return Result.fail(denied);
+        }
         deliveryPersonMapper.updateById(person);
         return Result.success();
     }
 
     @Operation(summary = "删除配送人员")
     @DeleteMapping("/person/{id}")
-    public Result<Void> deletePerson(@PathVariable Long id) {
+    public Result<Void> deletePerson(@PathVariable Long id, HttpServletRequest request) {
+        String denied = staffDenied(request);
+        if (denied != null) {
+            return Result.fail(denied);
+        }
         deliveryPersonMapper.deleteById(id);
         return Result.success();
     }
 
     @Operation(summary = "修改配送人员状态")
     @PutMapping("/person/{id}/status/{status}")
-    public Result<Void> updatePersonStatus(@PathVariable Long id, @PathVariable Integer status) {
+    public Result<Void> updatePersonStatus(@PathVariable Long id, @PathVariable Integer status, HttpServletRequest request) {
+        String denied = staffDenied(request);
+        if (denied != null) {
+            return Result.fail(denied);
+        }
         DeliveryPerson person = deliveryPersonMapper.selectById(id);
         if (person != null) {
             person.setStatus(status);
@@ -99,7 +126,11 @@ public class DeliveryController {
 
     @Operation(summary = "获取空闲配送人员")
     @GetMapping("/person/idle")
-    public Result<List<DeliveryPerson>> getIdlePersons() {
+    public Result<List<DeliveryPerson>> getIdlePersons(HttpServletRequest request) {
+        String denied = staffDenied(request);
+        if (denied != null) {
+            return Result.fail(denied);
+        }
         LambdaQueryWrapper<DeliveryPerson> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(DeliveryPerson::getStatus, 0);
         List<DeliveryPerson> persons = deliveryPersonMapper.selectList(wrapper);
@@ -115,7 +146,22 @@ public class DeliveryController {
             @RequestParam(defaultValue = "10") Integer pageSize,
             @RequestParam(required = false) Integer deliveryStatus,
             @RequestParam(required = false) Long deliveryPersonId,
-            @RequestParam(required = false) Long orderId) {
+            @RequestParam(required = false) Long orderId,
+            HttpServletRequest request) {
+        Integer role = currentRole(request);
+        if (role == null) {
+            return Result.fail("未登录");
+        }
+        if (role == 2) {
+            /* 配送员只能看自己账号的配送任务，忽略前端传入的 deliveryPersonId */
+            DeliveryPerson me = currentPerson(request);
+            if (me == null) {
+                return Result.success(new PageResult<>(new ArrayList<>(), 0L, (long) pageNum, (long) pageSize));
+            }
+            deliveryPersonId = me.getId();
+        } else if (role != 0 && role != 1) {
+            return Result.fail("无权访问该功能");
+        }
         Page<DeliveryTask> page = new Page<>(pageNum, pageSize);
         LambdaQueryWrapper<DeliveryTask> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(deliveryStatus != null, DeliveryTask::getDeliveryStatus, deliveryStatus)
@@ -152,8 +198,15 @@ public class DeliveryController {
 
     @Operation(summary = "获取配送任务详情")
     @GetMapping("/task/{id}")
-    public Result<DeliveryTask> getTaskDetail(@PathVariable Long id) {
+    public Result<DeliveryTask> getTaskDetail(@PathVariable Long id, HttpServletRequest request) {
         DeliveryTask task = deliveryTaskMapper.selectById(id);
+        if (task == null) {
+            return Result.fail("配送任务不存在");
+        }
+        String denied = taskAccessError(task, request);
+        if (denied != null) {
+            return Result.fail(denied);
+        }
         
         // 关联查询订单编号、配送员姓名等信息
         if (task != null) {
@@ -183,7 +236,11 @@ public class DeliveryController {
 
     @Operation(summary = "创建配送任务")
     @PostMapping("/task")
-    public Result<DeliveryTask> createTask(@RequestBody DeliveryTask task) {
+    public Result<DeliveryTask> createTask(@RequestBody DeliveryTask task, HttpServletRequest request) {
+        String denied = staffDenied(request);
+        if (denied != null) {
+            return Result.fail(denied);
+        }
         task.setDeliveryStatus(0); // 待取货
         deliveryTaskMapper.insert(task);
         return Result.success(task);
@@ -192,10 +249,15 @@ public class DeliveryController {
     @Operation(summary = "开始配送")
     @PutMapping("/task/{id}/start")
     public Result<Void> startDelivery(@PathVariable Long id,
-                                      @RequestBody(required = false) StartDeliveryRequest request) {
+                                      @RequestBody(required = false) StartDeliveryRequest request,
+                                      HttpServletRequest httpRequest) {
         DeliveryTask task = deliveryTaskMapper.selectById(id);
         if (task == null) {
             return Result.fail("配送任务不存在");
+        }
+        String denied = taskAccessError(task, httpRequest);
+        if (denied != null) {
+            return Result.fail(denied);
         }
         if (Integer.valueOf(2).equals(task.getDeliveryStatus())) {
             return Result.fail("任务已送达");
@@ -227,10 +289,14 @@ public class DeliveryController {
     @Operation(summary = "完成配送")
     @PutMapping("/task/complete")
     @Transactional(rollbackFor = Exception.class)
-    public Result<Void> completeDelivery(@RequestBody CompleteRequest request) {
+    public Result<Void> completeDelivery(@RequestBody CompleteRequest request, HttpServletRequest httpRequest) {
         DeliveryTask task = deliveryTaskMapper.selectById(request.getDeliveryTaskId());
         if (task == null) {
             return Result.fail("配送任务不存在");
+        }
+        String denied = taskAccessError(task, httpRequest);
+        if (denied != null) {
+            return Result.fail(denied);
         }
         deliverySimulationService.stop(task.getId());
         
@@ -272,19 +338,32 @@ public class DeliveryController {
 
     @Operation(summary = "异常上报")
     @PutMapping("/task/{id}/exception")
-    public Result<Void> reportException(@PathVariable Long id, @RequestBody(required = false) Object data) {
+    public Result<Void> reportException(@PathVariable Long id, @RequestBody(required = false) Object data, HttpServletRequest request) {
         DeliveryTask task = deliveryTaskMapper.selectById(id);
-        if (task != null) {
-            task.setDeliveryStatus(3); // 异常
-            deliveryTaskMapper.updateById(task);
-            deliverySimulationService.stop(task.getId());
+        if (task == null) {
+            return Result.fail("配送任务不存在");
         }
+        String denied = taskAccessError(task, request);
+        if (denied != null) {
+            return Result.fail(denied);
+        }
+        task.setDeliveryStatus(3); // 异常
+        deliveryTaskMapper.updateById(task);
+        deliverySimulationService.stop(task.getId());
         return Result.success();
     }
 
     @Operation(summary = "获取配送轨迹（按记录时间升序）")
     @GetMapping("/task/{taskId}/track")
-    public Result<List<DeliveryTrack>> getDeliveryTrack(@PathVariable Long taskId) {
+    public Result<List<DeliveryTrack>> getDeliveryTrack(@PathVariable Long taskId, HttpServletRequest request) {
+        DeliveryTask task = deliveryTaskMapper.selectById(taskId);
+        if (task == null) {
+            return Result.fail("配送任务不存在");
+        }
+        String denied = taskAccessError(task, request);
+        if (denied != null) {
+            return Result.fail(denied);
+        }
         List<DeliveryTrack> tracks = deliveryTrackMapper.selectList(new LambdaQueryWrapper<DeliveryTrack>()
                 .eq(DeliveryTrack::getDeliveryTaskId, taskId)
                 .orderByAsc(DeliveryTrack::getRecordTime)
@@ -294,7 +373,7 @@ public class DeliveryController {
 
     @Operation(summary = "上报配送位置")
     @PostMapping("/task/location")
-    public Result<Void> reportLocation(@RequestBody ReportLocationRequest request) {
+    public Result<Void> reportLocation(@RequestBody ReportLocationRequest request, HttpServletRequest httpRequest) {
         if (request == null || request.getTaskId() == null
                 || request.getLongitude() == null || request.getLatitude() == null) {
             return Result.fail("位置参数不完整");
@@ -302,6 +381,10 @@ public class DeliveryController {
         DeliveryTask task = deliveryTaskMapper.selectById(request.getTaskId());
         if (task == null) {
             return Result.fail("配送任务不存在");
+        }
+        String denied = taskAccessError(task, httpRequest);
+        if (denied != null) {
+            return Result.fail(denied);
         }
         if (Integer.valueOf(2).equals(task.getDeliveryStatus())) {
             return Result.fail("任务已送达，不能继续上报位置");
@@ -317,6 +400,58 @@ public class DeliveryController {
         track.setRecordTime(LocalDateTime.now());
         deliveryTrackMapper.insert(track);
         return Result.success();
+    }
+
+    // ==================== 权限辅助 ====================
+
+    private Long currentUserId(HttpServletRequest request) {
+        Object value = request.getAttribute("userId");
+        return value == null ? null : Long.valueOf(value.toString());
+    }
+
+    private Integer currentRole(HttpServletRequest request) {
+        Object value = request.getAttribute("role");
+        return value == null ? null : Integer.valueOf(value.toString());
+    }
+
+    /** 当前登录配送员账号对应的配送员档案 */
+    private DeliveryPerson currentPerson(HttpServletRequest request) {
+        Long userId = currentUserId(request);
+        if (userId == null) {
+            return null;
+        }
+        List<DeliveryPerson> list = deliveryPersonMapper.selectList(new LambdaQueryWrapper<DeliveryPerson>()
+                .eq(DeliveryPerson::getUserId, userId)
+                .last("limit 1"));
+        return list.isEmpty() ? null : list.get(0);
+    }
+
+    /** 只有管理员/调度员可以访问的接口（配送人员管理、创建任务等） */
+    private String staffDenied(HttpServletRequest request) {
+        Integer role = currentRole(request);
+        if (role != null && (role == 0 || role == 1)) {
+            return null;
+        }
+        return "无权访问该功能";
+    }
+
+    /** 配送任务访问校验：管理员/调度员可看全部，配送员只能看/操作自己账号的任务 */
+    private String taskAccessError(DeliveryTask task, HttpServletRequest request) {
+        Integer role = currentRole(request);
+        if (role == null) {
+            return "未登录";
+        }
+        if (role == 0 || role == 1) {
+            return null;
+        }
+        if (role == 2) {
+            DeliveryPerson me = currentPerson(request);
+            if (me == null || task == null || !Objects.equals(task.getDeliveryPersonId(), me.getId())) {
+                return "无权查看或操作该配送任务";
+            }
+            return null;
+        }
+        return "无权访问该功能";
     }
     
     // 内部类
