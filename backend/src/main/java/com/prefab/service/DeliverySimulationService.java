@@ -96,15 +96,6 @@ public class DeliverySimulationService {
             return;
         }
         Order order = orderMapper.selectById(task.getOrderId());
-        if (order == null) {
-            return;
-        }
-        if (order.getLongitude() == null || order.getLatitude() == null) {
-            log.warn("配送任务 {} 缺少客户坐标，无法启动位置推进", taskId);
-            return;
-        }
-        double endLng = order.getLongitude().doubleValue();
-        double endLat = order.getLatitude().doubleValue();
 
         List<double[]> pts = new ArrayList<>();
         if (routePoints != null) {
@@ -117,6 +108,13 @@ public class DeliverySimulationService {
         DeliveryTrack lastTrack = latestTrack(taskId);
         if (pts.size() < 2) {
             pts.clear();
+            /* 只有没拿到地图路线时才需要客户坐标来兜底 */
+            if (order == null || order.getLongitude() == null || order.getLatitude() == null) {
+                log.warn("配送任务 {} 缺少客户坐标且未提供路线，无法启动位置推进", taskId);
+                return;
+            }
+            double endLng = order.getLongitude().doubleValue();
+            double endLat = order.getLatitude().doubleValue();
             if (lastTrack != null && lastTrack.getLongitude() != null && lastTrack.getLatitude() != null) {
                 pts.add(new double[]{lastTrack.getLongitude().doubleValue(), lastTrack.getLatitude().doubleValue()});
             } else {
